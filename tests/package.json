@@ -1,0 +1,11 @@
+{
+  "name": "music-archive-tests",
+  "private": true,
+  "description": "End-to-end tests for index.html against a stand-in Jellyfin server",
+  "scripts": {
+    "test": "bash run.sh"
+  },
+  "dependencies": {
+    "playwright-core": "^1.49.0"
+  }
+}

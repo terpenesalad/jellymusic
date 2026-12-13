@@ -12,3 +12,7 @@ android/local.properties
 tools/test/node_modules/
 tools/test/index.html
 desktop/site/
+
+tests/node_modules/
+tests/media/
+tests/fixtures/

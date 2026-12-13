@@ -3019,17 +3019,377 @@ async function api(path,params={}){
     // Token expired — clear and redirect to login
     localStorage.removeItem('ma');location.reload();throw new Error('Unauthorized');
   }
-  if(!r.ok)throw new Error(r.status);return r.json();
+  if(!r.ok){const e=new Error(r.status);e.status=r.status;throw e;}
+  const j=await r.json();harvestImageTags(j);return j;
 }
-async function apiPost(path,body={}){
-  const r=await fetch(S.url+path,{method:'POST',headers:{'Content-Type':'application/json',...AH()},body:JSON.stringify(body)});
-  if(!r.ok)throw new Error(r.status);const txt=await r.text();return txt?JSON.parse(txt):null;
+async function apiPost(path,body={},opts={}){
+  // Errors carry .status (see jfFetch) so callers can explain what went wrong.
+  const r=await jfFetch('POST',path,{body,retries:opts.retries||0});
+  const txt=await r.text();return txt?JSON.parse(txt):null;
 }
 async function apiUpdate(path,body){
   // Some Jellyfin endpoints use POST for updates
   const r=await fetch(S.url+path,{method:'POST',headers:{'Content-Type':'application/json',...AH()},body:JSON.stringify(body)});
   return r.ok;
 }
+/* ── RELIABLE REQUESTS ──
+   One helper for every write to the server. It retries what is safe to
+   retry (no connection, 5xx, 429), renews the desktop app's sign-in on a
+   401, and throws errors that carry the HTTP status, so callers can tell
+   "no permission" from "server down" from "playlist gone" instead of
+   showing a bare "Failed". */
+function httpError(status,msg){const e=new Error(msg||('HTTP '+status));e.status=status;return e;}
+const _sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function jfFetch(method,path,opts={}){
+  const {body,headers={},retries=0}=opts;
+  let reauthed=false;
+  for(let attempt=0;;attempt++){
+    let r=null;
+    try{
+      const h={...AH(),...headers};let b=body;
+      if(b!==undefined&&b!==null&&typeof b==='object'&&!(b instanceof Blob)){h['Content-Type']='application/json';b=JSON.stringify(b);}
+      r=await fetch(S.url+path,{method,headers:h,body:b});
+    }catch(e){r=null;}
+    if(r&&r.status===401&&window.maDesktop&&!reauthed){
+      reauthed=true;
+      try{if(await silentReauth()==='ok'){attempt--;continue;}}catch(e){}
+    }
+    const transient=!r||r.status>=500||r.status===429||r.status===408;
+    if(transient&&attempt<retries){await _sleep(700*(attempt+1));continue;}
+    if(!r)throw httpError(0,"Can't reach your server");
+    if(!r.ok){let t='';try{t=(await r.text()).slice(0,200);}catch(e){}throw httpError(r.status,t||('HTTP '+r.status));}
+    return r;
+  }
+}
+function errText(e){
+  const s=e&&e.status;
+  if(s===0)return "can't reach your server";
+  if(s===401)return 'your sign-in expired — sign in again';
+  if(s===403)return 'your account isn’t allowed to change this';
+  if(s===404)return 'it no longer exists on the server';
+  if(s===400)return 'the server rejected it';
+  if(s>=500)return 'the server hit an error ('+s+')';
+  return (e&&e.message)||'unknown error';
+}
+const normId=id=>String(id||'').replace(/-/g,'').toLowerCase();
+
+/* ── IN-APP CONFIRM ──
+   A styled replacement for confirm() that can explain itself and offer more
+   than yes/no. Resolves to the chosen button's key, or null if dismissed. */
+function maAsk({title,body,ok='OK',cancel='Cancel',alt=null,danger=false}){
+  return new Promise(resolve=>{
+    let ov=document.getElementById('modal-ask');
+    if(!ov){
+      ov=document.createElement('div');ov.className='modal-overlay';ov.id='modal-ask';
+      ov.innerHTML='<div class="modal-box"><div class="modal-title" id="ask-title"></div><div id="ask-body" style="font-size:14px;line-height:1.5;color:var(--text2);white-space:pre-line;"></div><div id="ask-btns"></div></div>';
+      document.body.appendChild(ov);
+    }
+    const finish=v=>{ov.classList.remove('open');ov.onclick=null;resolve(v);};
+    ov.onclick=e=>{if(e.target===ov)finish(null);};
+    ov.querySelector('#ask-title').textContent=title;
+    ov.querySelector('#ask-body').textContent=body;
+    const btns=ov.querySelector('#ask-btns');btns.innerHTML='';
+    const mk=(cls,label,val,extra='')=>{const b=document.createElement('button');b.className=cls;b.textContent=label;b.style.cssText=extra;b.onclick=()=>finish(val);return b;};
+    const main=document.createElement('div');main.className='modal-btns';
+    if(cancel)main.appendChild(mk('modal-cancel',cancel,null));
+    main.appendChild(mk('modal-create',ok,'ok',danger?'background:#ff6060;':''));
+    btns.appendChild(main);
+    if(alt){const a=mk('modal-cancel',alt,'alt','width:100%;margin-top:10px;flex:none;');btns.appendChild(a);}
+    ov.classList.add('open');
+  });
+}
+
+/* ============================================================
+   PLAYLIST EDITS
+   Every add, remove, reorder and rename goes through here.
+
+   Why "some playlists won't take songs": Jellyfin 10.9+ only lets a
+   playlist's OWNER (or someone it was shared with, with edit rights) change
+   it, and answers everyone else with 403. When a server upgrades to 10.9,
+   playlists that had no recorded owner are made public but left ownerless,
+   so everybody can see them and nobody can change them. Playlists imported
+   from .m3u files in the music folder have no owner either, and so do other
+   accounts' public playlists. There is no API to take ownership, so the fix
+   is to offer a copy that belongs to you — same songs, order, name,
+   description and cover — and, for server-made playlists, retire the
+   locked original once the copy is verified.
+============================================================ */
+const PLAYLIST_FILE_RE=/\.(m3u8?|pls|wpl|zpl|xspf|asx|cue)$/i;
+
+async function plItemIds(plId){
+  // Ordered track IDs, or null if this server can't say (pre-10.9).
+  try{const r=await jfFetch('GET',`/Playlists/${plId}`,{retries:1});const j=await r.json();if(Array.isArray(j.ItemIds))return j.ItemIds.map(normId);}catch(e){}
+  return null;
+}
+async function plTracks(plId){
+  // Full ordered track list. /Playlists/{id}/Items keeps playlist order.
+  try{
+    const r=await jfFetch('GET',`/Playlists/${plId}/Items?UserId=${S.uid}&Fields=RunTimeTicks,Artists,AlbumId`,{retries:1});
+    const j=await r.json();return j.Items||[];
+  }catch(e){
+    const j=await api(`/Users/${S.uid}/Items`,{ParentId:plId,Fields:'RunTimeTicks,Artists,AlbumId'});
+    return j.Items||[];
+  }
+}
+function plFromCache(id){return (S.cache.playlists||[]).find(p=>p.Id===id)||null;}
+async function refreshPlaylistsCache(){
+  try{
+    const d=await api(`/Users/${S.uid}/Items`,{IncludeItemTypes:'Playlist',Recursive:true,SortBy:'SortName',Fields:'Overview,PrimaryImageAspectRatio,ChildCount,Path'});
+    S.cache.playlists=d.Items||[];
+    if(S.libTab==='playlists'&&document.getElementById('view-library')?.classList.contains('active'))renderLib();
+  }catch(e){}
+}
+
+/* Add one or more tracks. Shows its own toast. Returns the playlist the
+   tracks ended up in (a new one if a locked playlist was replaced), or null. */
+async function addTracksToPlaylist(pl,tracks,{quiet=false}={}){
+  tracks=(Array.isArray(tracks)?tracks:[tracks]).filter(t=>t&&t.Id);
+  if(!pl||!pl.Id||!tracks.length)return null;
+  // Jellyfin silently skips songs that are already there, so check first —
+  // otherwise we'd say "Added" and draw a duplicate row that isn't real.
+  const have=await plItemIds(pl.Id);
+  let fresh=tracks;
+  if(have){const set=new Set(have);fresh=tracks.filter(t=>!set.has(normId(t.Id)));}
+  else if(S._currentPlaylistId===pl.Id&&S._currentPlaylistTracks){const set=new Set(S._currentPlaylistTracks.map(t=>normId(t.Id)));fresh=tracks.filter(t=>!set.has(normId(t.Id)));}
+  if(!fresh.length){if(!quiet)showToast(tracks.length===1?`Already in "${pl.Name}"`:`Those are already in "${pl.Name}"`);return pl;}
+  try{
+    await jfFetch('POST',`/Playlists/${pl.Id}/Items?Ids=${fresh.map(t=>t.Id).join(',')}&UserId=${S.uid}`,{retries:2});
+  }catch(e){
+    if(e.status===403){
+      const np=await fixLockedPlaylist(pl,{addTracks:fresh,why:'add songs to'});
+      return np;
+    }
+    if(e.status===404)refreshPlaylistsCache();
+    showToast(`Couldn't add to "${pl.Name}" — ${errText(e)}`,4000);
+    return null;
+  }
+  if(S._currentPlaylistId===pl.Id)fresh.forEach(t=>appendTrackToPlaylistView(t));
+  const c=plFromCache(pl.Id);if(c&&typeof c.ChildCount==='number')c.ChildCount+=fresh.length;
+  if(!quiet)showToast(fresh.length===1?(tracks.length===1?`Added to "${pl.Name}"`:`Added 1 new song to "${pl.Name}"`):`Added ${fresh.length} songs to "${pl.Name}"`);
+  return pl;
+}
+
+/* Offer to replace a playlist this account can't change with an identical
+   one it owns, then carry out the change that was refused. */
+async function fixLockedPlaylist(pl,{addTracks=[],why='change'}={}){
+  let full=pl;
+  try{full=await api(`/Users/${S.uid}/Items/${pl.Id}`);}catch(e){}
+  const isFile=PLAYLIST_FILE_RE.test(full.Path||'');
+  const body=isFile
+    ? `“${full.Name}” comes from a playlist file in your music folder, and Jellyfin doesn't let anyone change those from an app.\n\nI can make an editable copy with the same songs, order and cover. Your original file stays untouched.`
+    : `Your server only lets a playlist's owner change it, and “${full.Name}” isn't owned by your account. This usually happens to playlists made before a Jellyfin update.\n\nI can replace it with an identical copy that's yours — same songs, order, name, description and cover — so you can edit it from now on.`;
+  // The API can't say WHO owns a playlist. If this server has other
+  // accounts, it might be theirs, so let the user keep the original.
+  let others=false;
+  if(!isFile){try{const r=await jfFetch('GET','/Users');const us=await r.json();others=(us||[]).filter(u=>u.Id!==S.uid).length>0;}catch(e){}}
+  const choice=await maAsk({title:`Can't ${why} this playlist yet`,
+    body:others?body+`\n\nIf it belongs to someone else on your server, keep their original.`:body,
+    ok:isFile?'Make editable copy':'Make it mine',cancel:'Not now',alt:others?'Copy it, keep the original':null});
+  if(choice!=='ok'&&choice!=='alt')return null;
+  showToast('Copying playlist…',8000);
+  try{
+    const np=await adoptPlaylist(full,{addTracks,keepOriginal:isFile||choice==='alt'});
+    return np;
+  }catch(e){
+    console.error('adoptPlaylist failed',e);
+    showToast(`Couldn't copy “${full.Name}” — ${errText(e)}. Nothing was changed.`,5000);
+    return null;
+  }
+}
+
+async function adoptPlaylist(full,{addTracks=[],keepOriginal=false}={}){
+  const oldId=full.Id;
+  const tracks=await plTracks(oldId);
+  const ids=[];const seen=new Set();
+  for(const t of [...tracks,...addTracks]){const k=normId(t.Id);if(!seen.has(k)){seen.add(k);ids.push(t.Id);}}
+  // 1. Create the copy with every song in order (one request, so order holds).
+  const res=await apiPost('/Playlists',{Name:full.Name,UserId:S.uid,Ids:ids,MediaType:'Audio'});
+  const newId=res&&(res.Id||res.id);
+  if(!newId)throw httpError(500,'Server did not return the new playlist');
+  // 2. Verify every song made it before touching the original.
+  let got=await plItemIds(newId);
+  if(!got){try{got=(await plTracks(newId)).map(t=>normId(t.Id));}catch(e){got=null;}}
+  if(got){
+    const g=new Set(got);
+    const missing=ids.filter(id=>!g.has(normId(id)));
+    if(missing.length){
+      // Try once more for anything that didn't land.
+      try{await jfFetch('POST',`/Playlists/${newId}/Items?Ids=${missing.join(',')}&UserId=${S.uid}`,{retries:2});}catch(e){}
+      const again=new Set((await plItemIds(newId))||[]);
+      const still=missing.filter(id=>!again.has(normId(id)));
+      if(still.length&&again.size){
+        // Don't delete anything; leave both so no songs can be lost.
+        keepOriginal=true;
+        console.warn('adoptPlaylist: songs missing from copy',still);
+      }
+    }
+  }
+  // 3. Description and cover (best effort — the songs are what matter).
+  if(full.Overview){try{const it=await api(`/Users/${S.uid}/Items/${newId}`);it.Overview=full.Overview;await jfFetch('POST',`/Items/${newId}`,{body:it});}catch(e){}}
+  try{
+    const info=await getImageInfo(oldId);
+    // Only carry over a cover someone chose. Jellyfin's auto-collages live in
+    // its metadata folder and will be regenerated for the copy anyway.
+    if(info&&!isAutoImagePath(info.Path)){
+      const r=await fetch(`${S.url}/Items/${oldId}/Images/Primary`,{headers:AH()});
+      if(r.ok){const blob=await r.blob();await uploadImageRaw(newId,blob);}
+    }
+  }catch(e){}
+  // 4. Retire the locked original (never a playlist file in the music folder).
+  let removed=false;
+  if(!keepOriginal){try{await jfFetch('DELETE',`/Items/${oldId}`);removed=true;}catch(e){}}
+  remapPlaylistId(oldId,newId);
+  await refreshPlaylistsCache();
+  const np=plFromCache(newId)||{Id:newId,Name:full.Name,Type:'Playlist'};
+  // Reopen the copy if the old one was on screen.
+  if(S._currentPlaylistId===oldId&&document.getElementById('view-album')?.classList.contains('active')){
+    S.navStack.pop();await openAlbum(np);
+  }
+  const added=addTracks.length;
+  showToast(removed
+    ? (added?`“${full.Name}” is yours now — song added`:`“${full.Name}” is yours now`)
+    : (keepOriginal&&PLAYLIST_FILE_RE.test(full.Path||'')
+        ? (added?`Made an editable copy and added the song`:`Made an editable copy`)
+        : (added?`Made your own copy and added the song. The old one is still there.`:`Made your own copy. The old one is still there.`)),4000);
+  return np;
+}
+function remapPlaylistId(oldId,newId){
+  try{
+    const s=JSON.parse(localStorage.getItem('ma_searches')||'[]');
+    let ch=false;for(const x of s){if(x&&x.Id===oldId){x.Id=newId;ch=true;}}
+    if(ch)localStorage.setItem('ma_searches',JSON.stringify(s));
+  }catch(e){}
+  if(S._addSongsPlaylist&&S._addSongsPlaylist.Id===oldId)S._addSongsPlaylist={...S._addSongsPlaylist,Id:newId};
+}
+
+/* ============================================================
+   COVERS
+   Covers only "save" if three things hold, and the app now checks all
+   three instead of assuming:
+   1. The server accepted the upload (admin accounts only; the reason is
+      shown if not).
+   2. The server's image tag actually changed afterwards.
+   3. For albums: Jellyfin re-reads image files in an album's own folder on
+      every library scan, and a cover.jpg/folder.jpg there beats one that
+      was uploaded, so an uploaded cover quietly reverts. Writing the new
+      cover INTO the album folder is the only way to make it stick, and
+      that needs the library's "Save artwork into media folders" option.
+   Every device then sees the change because image URLs carry Jellyfin's
+   image tag, which changes whenever the picture does.
+============================================================ */
+const normPath=p=>String(p||'').replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase();
+const inFolder=(file,folder)=>{const f=normPath(file),d=normPath(folder);return !!f&&!!d&&f.startsWith(d+'/');};
+const isAutoImagePath=p=>/\/metadata\/library\//.test(normPath(p));
+async function getImageInfo(id){
+  try{const r=await jfFetch('GET',`/Items/${id}/Images`,{retries:1});const a=await r.json();return (a||[]).find(i=>i.ImageType==='Primary')||null;}catch(e){return null;}
+}
+async function currentImageTag(id){
+  try{const it=await api(`/Users/${S.uid}/Items/${id}`);return (it.ImageTags&&it.ImageTags.Primary)||null;}catch(e){return undefined;}
+}
+async function musicLibraryFor(path){
+  try{
+    const r=await jfFetch('GET','/Library/VirtualFolders',{retries:1});
+    const libs=await r.json();
+    return (libs||[]).find(l=>(l.Locations||[]).some(loc=>inFolder(path,loc)))||null;
+  }catch(e){return null;}
+}
+
+/* Upload a cover and prove it took. Returns {ok, msg}. */
+async function setItemCover(itemId,file,{label='Cover'}={}){
+  let item=null;try{item=await api(`/Users/${S.uid}/Items/${itemId}`);}catch(e){}
+  const beforeTag=item&&item.ImageTags&&item.ImageTags.Primary||null;
+  const isAlbum=item&&item.Type==='MusicAlbum';
+  // Albums: will a cover file in the album folder win the next scan?
+  if(isAlbum&&item.Path){
+    const info=await getImageInfo(itemId);
+    if(info&&inFolder(info.Path,item.Path)){
+      const lib=await musicLibraryFor(item.Path);
+      if(lib&&!lib.LibraryOptions?.SaveLocalMetadata){
+        const c=await maAsk({
+          title:'Make this cover stick?',
+          body:`“${item.Name}” has its own cover file in its music folder, and Jellyfin switches back to that file every time it scans your library.\n\nTo keep the new cover, Jellyfin needs to write it into the album's folder. I can turn on “Save artwork into media folders” for your ${lib.Name||'music'} library — that's what Jellyfin uses for exactly this.`,
+          ok:'Turn on & save',cancel:'Cancel',alt:'Just this once (may revert)'});
+        if(c===null)return {ok:false,cancelled:true,msg:'Cover not changed'};
+        if(c==='ok'){
+          try{
+            await jfFetch('POST','/Library/VirtualFolders/LibraryOptions',{body:{Id:lib.ItemId,LibraryOptions:{...lib.LibraryOptions,SaveLocalMetadata:true}},retries:1});
+          }catch(e){return {ok:false,msg:`Couldn't change the library setting — ${errText(e)}`};}
+        }
+      }
+    }
+  }
+  try{await uploadImageRaw(itemId,file);}
+  catch(e){
+    const why=e.status===403?'only a server admin can change covers':e.status===400?'the server doesn’t accept that image type — try a JPG or PNG':errText(e);
+    return {ok:false,msg:`${label} not saved — ${why}`};
+  }
+  // Prove it: the tag must change.
+  let afterTag=await currentImageTag(itemId);
+  if(afterTag===beforeTag&&afterTag!==undefined){await _sleep(800);afterTag=await currentImageTag(itemId);}
+  if(afterTag!==undefined&&afterTag===beforeTag)return {ok:false,msg:`${label} not saved — the server kept the old one`};
+  if(afterTag)_imgTags[itemId]=afterTag;
+  bustImgCache(itemId);
+  refreshImagesFor(itemId);
+  // Albums: did it land somewhere a scan won't undo?
+  if(isAlbum&&item.Path){
+    const info=await getImageInfo(itemId);
+    const lib=await musicLibraryFor(item.Path);
+    if(info&&!inFolder(info.Path,item.Path)&&lib&&lib.LibraryOptions?.SaveLocalMetadata){
+      return {ok:true,warn:true,msg:`${label} saved, but Jellyfin couldn't write it into the album folder (check it has write access to your music), so a scan may undo it`};
+    }
+  }
+  return {ok:true,msg:`${label} saved`};
+}
+
+/* Point every on-screen copy of an item's image at the new picture. */
+function refreshImagesFor(id){
+  const needle=`/Items/${id}/Images/`;
+  const fix=u=>{try{const x=new URL(u);x.searchParams.set('cb',_imgCacheBust[id]||Date.now());if(_imgTags[id])x.searchParams.set('tag',_imgTags[id]);return x.toString();}catch(e){return u;}};
+  document.querySelectorAll('img').forEach(el=>{if(el.src&&el.src.includes(needle)){el.src=fix(el.src);}});
+  document.querySelectorAll('[style*="Images/"]').forEach(el=>{
+    const bg=el.style.backgroundImage;if(!bg||!bg.includes(needle))return;
+    const m=bg.match(/url\(["']?([^"')]+)["']?\)/);if(m)el.style.backgroundImage=`url(${fix(m[1])})`;
+  });
+  // Lock screen / notification artwork.
+  try{if(S.track&&(S.track.AlbumId===id||S.track.Id===id))setMediaSession(S.track);}catch(e){}
+  // Keep cached library entries in step.
+  for(const k of ['albums','playlists','artists']){const it=(S.cache[k]||[]).find(x=>x.Id===id);if(it){it.ImageTags=it.ImageTags||{};if(_imgTags[id])it.ImageTags.Primary=_imgTags[id];}}
+}
+
+/* ── IMAGE TAGS ──
+   Jellyfin gives every image a tag that changes when the picture changes.
+   Putting it in the image URL means a new cover is a new URL on every
+   device, so phones can't keep showing an old cached cover for weeks
+   (untagged images are sent with no expiry, which browsers guess at). It
+   also lets unchanged covers be cached for a year. */
+const _imgTags=(()=>{try{return JSON.parse(localStorage.getItem('ma_imgtags')||'{}');}catch(e){return {};}})();
+let _imgTagsSaveT=0;
+function harvestImageTags(j){
+  try{
+    const list=Array.isArray(j)?j:(j&&Array.isArray(j.Items)?j.Items:(j&&j.Id?[j]:[]));
+    let changed=false;
+    for(const it of list){
+      if(!it||!it.Id)continue;
+      if(it.ImageTags){
+        const t=it.ImageTags.Primary;
+        if(t&&_imgTags[it.Id]!==t){_imgTags[it.Id]=t;changed=true;}
+        else if(!t&&_imgTags[it.Id]){delete _imgTags[it.Id];changed=true;}
+      }
+      if(it.AlbumId&&it.AlbumPrimaryImageTag&&_imgTags[it.AlbumId]!==it.AlbumPrimaryImageTag){_imgTags[it.AlbumId]=it.AlbumPrimaryImageTag;changed=true;}
+    }
+    if(changed){
+      clearTimeout(_imgTagsSaveT);
+      _imgTagsSaveT=setTimeout(()=>{
+        try{
+          const keys=Object.keys(_imgTags);
+          if(keys.length>6000)keys.slice(0,keys.length-6000).forEach(k=>delete _imgTags[k]);
+          localStorage.setItem('ma_imgtags',JSON.stringify(_imgTags));
+        }catch(e){}
+      },1500);
+    }
+  }catch(e){}
+}
+
 /* Centre-crop any image file to a uniform 1024x1024 square JPEG.
    Covers uploaded at random aspect ratios (phone photos, screenshots,
    landscape art) made the playlist grid and now-playing art render
@@ -3063,6 +3423,11 @@ async function squareCropImage(file,size=1024){
 }
 
 async function uploadImage(itemId,file){
+  try{await uploadImageRaw(itemId,file);return true;}
+  catch(e){console.error('Image upload failed',e.status,e.message);return false;}
+}
+/* Throws an error carrying the HTTP status when the server refuses. */
+async function uploadImageRaw(itemId,file){
   // Standardise every cover to a 1024x1024 square before upload so all
   // covers render identically across the app (grid, now playing, mini).
   const squared=await squareCropImage(file);
@@ -3080,17 +3445,13 @@ async function uploadImage(itemId,file){
     reader.onerror=()=>reject(reader.error);
     reader.readAsDataURL(uploadBlob);
   });
-  const r=await fetch(`${S.url}/Items/${itemId}/Images/Primary`,{
-    method:'POST',
-    headers:{'Content-Type':uploadBlob.type||'image/jpeg',...AH()},
-    body:base64,
-  });
-  if(!r.ok){
-    // Log helpful diagnostic info for debugging
-    let txt='';try{txt=await r.text();}catch{}
-    console.error('Image upload failed',r.status,txt);
-    return false;
-  }
+  // Jellyfin only accepts real image types. If the browser couldn't decode
+  // the picture to re-encode it (HEIC from a phone camera, say), sending it
+  // labelled as a JPEG would save a broken cover, so refuse it clearly.
+  let type=(uploadBlob.type||'').toLowerCase();
+  if(uploadBlob===file&&type&&!/^image\/(jpeg|jpg|png|webp|gif|bmp)$/.test(type))throw httpError(400,'unsupported image type '+type);
+  if(!/^image\/(jpeg|jpg|png|webp|gif|bmp)$/.test(type))type='image/jpeg';
+  await jfFetch('POST',`/Items/${itemId}/Images/Primary`,{headers:{'Content-Type':type},body:base64,retries:1});
   return true;
 }
 
@@ -3177,7 +3538,7 @@ let _imgCacheBust=(()=>{try{return JSON.parse(localStorage.getItem('ma_imgbust')
    shape regardless of the original artwork's aspect ratio — no more mixed
    tile sizes in the Library. Scale-to-fit remains the default for large
    artwork (player view) where cropping would cut off the cover. */
-function imgSrc(id,tag='Primary',sz=300,fill=false){return `${S.url}/Items/${id}/Images/${tag}?${fill?`fillWidth=${sz}&fillHeight=${sz}`:`maxWidth=${sz}&maxHeight=${sz}`}&api_key=${S.token}${_imgCacheBust[id]?'&cb='+_imgCacheBust[id]:''}`;}
+function imgSrc(id,tag='Primary',sz=300,fill=false){return `${S.url}/Items/${id}/Images/${tag}?${fill?`fillWidth=${sz}&fillHeight=${sz}`:`maxWidth=${sz}&maxHeight=${sz}`}&api_key=${S.token}${tag==='Primary'&&_imgTags[id]?'&tag='+_imgTags[id]:''}${_imgCacheBust[id]?'&cb='+_imgCacheBust[id]:''}`;}
 function bustImgCache(id){
   _imgCacheBust[id]=Date.now();
   try{localStorage.setItem('ma_imgbust',JSON.stringify(_imgCacheBust));}catch{}
@@ -4427,7 +4788,7 @@ function updateDrivingUI(){
    TOAST
 ============================================================ */
 let _tt;
-function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(_tt);_tt=setTimeout(()=>t.classList.remove('show'),2400);}
+function showToast(msg,ms){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('show');clearTimeout(_tt);_tt=setTimeout(()=>t.classList.remove('show'),ms||Math.max(2400,Math.min(6000,String(msg).length*60)));}
 
 /* ============================================================
    BOTTOM SHEET
@@ -4445,8 +4806,11 @@ function showTrackSheet(track){
   //  2. The track has a PlaylistItemId — Jellyfin populates this ONLY when the
   //     track was fetched via a playlist's children, so it's a reliable marker
   //     even if the user navigated in via a non-standard path.
-  const hasPlItemId=!!track.PlaylistItemId;
-  const inPlaylist=!!S._currentPlaylistId||hasPlItemId;
+  // Only while that playlist is actually on screen and holds this song —
+  // the ID lingers after you navigate away, which used to offer "Remove
+  // from playlist" on unrelated songs from search or home.
+  const plOnScreen=!!S._currentPlaylistId&&document.getElementById('view-album')?.classList.contains('active');
+  const inPlaylist=plOnScreen&&(S._currentPlaylistTracks||[]).some(t=>normId(t.Id)===normId(track.Id));
   const plItemId=track.PlaylistItemId||track.Id;
   const plId=S._currentPlaylistId||'';
   const sc=document.getElementById('sheet-content');
@@ -4517,39 +4881,40 @@ async function viewTrackAlbum(track){
 }
 
 async function removeFromPlaylist(playlistId,plItemId,trackId){
-  // Robust remove: Jellyfin wants the PlaylistItemId (a unique per-row ID),
-  // not the track ID. If we don't have the playlist ID (from navigation),
-  // fall back to S._currentPlaylistId.
+  // Jellyfin 10.9+ identifies a playlist entry by the track's own ID; older
+  // servers used a separate per-row PlaylistItemId. Try whichever we have,
+  // then CHECK the playlist — the server answers 204 even when an ID
+  // matched nothing, so a bare "OK" isn't proof anything was removed.
   const plId=playlistId||S._currentPlaylistId;
   if(!plId){showToast('Cannot remove — playlist unknown');return;}
-  try{
-    let ok=false;
-    // Attempt 1: the correct endpoint — EntryIds is the PlaylistItemId
-    const res1=await fetch(`${S.url}/Playlists/${plId}/Items?EntryIds=${encodeURIComponent(plItemId)}`,{
-      method:'DELETE',headers:AH(),
-    });
-    ok=res1.ok;
-    // Attempt 2 (fallback): some older Jellyfin servers accept track ID
-    if(!ok&&plItemId!==trackId){
-      const res2=await fetch(`${S.url}/Playlists/${plId}/Items?EntryIds=${encodeURIComponent(trackId)}`,{
-        method:'DELETE',headers:AH(),
-      });
-      ok=res2.ok;
+  const pl=plFromCache(plId)||{Id:plId,Name:S._currentPlaylistName||'this playlist'};
+  const tryIds=[...new Set([plItemId,trackId].filter(Boolean))];
+  let lastErr=null,gone=false;
+  for(const eid of tryIds){
+    try{
+      await jfFetch('DELETE',`/Playlists/${plId}/Items?EntryIds=${encodeURIComponent(eid)}`,{retries:1});
+    }catch(e){
+      if(e.status===403){
+        const np=await fixLockedPlaylist(pl,{why:'remove songs from'});
+        if(np&&np.Id!==plId)await removeFromPlaylist(np.Id,trackId,trackId);
+        return;
+      }
+      lastErr=e;continue;
     }
-    if(!ok){showToast('Failed to remove — server rejected request');return;}
-    showToast('Removed from playlist');
-    if(S._currentPlaylistTracks){
-      S._currentPlaylistTracks=S._currentPlaylistTracks.filter(t=>t.Id!==trackId);
-    }
-    const rowEl=document.getElementById(`tr-${trackId}`);
-    if(rowEl)rowEl.remove();
-    const meta=document.getElementById('album-meta');
-    if(meta&&S._currentPlaylistTracks){
-      meta.textContent=meta.textContent.replace(/\d+ song/,S._currentPlaylistTracks.length+' song');
-    }
-  }catch(e){
-    showToast('Failed to remove track');
+    const ids=await plItemIds(plId);
+    if(!ids||!ids.includes(normId(trackId))){gone=true;break;}
   }
+  if(!gone){showToast(`Couldn't remove it — ${lastErr?errText(lastErr):'the server kept it'}`,4000);return;}
+  showToast(`Removed from "${pl.Name}"`);
+  if(S._currentPlaylistId===plId){
+    if(S._currentPlaylistTracks)S._currentPlaylistTracks=S._currentPlaylistTracks.filter(t=>normId(t.Id)!==normId(trackId));
+    const rowEl=document.getElementById(`tr-${trackId}`);
+    const container=document.getElementById('playlist-tracks-container');
+    if(rowEl)rowEl.remove();
+    if(container)renumberPlaylistRows(container);
+    updatePlaylistMeta();
+  }
+  const c=plFromCache(plId);if(c&&typeof c.ChildCount==='number'&&c.ChildCount>0)c.ChildCount--;
 }
 
 async function viewTrackArtist(track){
@@ -4580,7 +4945,8 @@ async function showAddToPlSheet(track){
     if(!pls.length){el.innerHTML='<div class="empty">No playlists yet</div>';return;}
     pls.forEach(pl=>{
       const row=document.createElement('div');row.className='sheet-pl-row';
-      row.onclick=async()=>{try{await apiPost(`/Playlists/${pl.Id}/Items?Ids=${track.Id}&UserId=${S.uid}`);closeSheet();showToast(`Added to "${pl.Name}"`);if(S._currentPlaylistId===pl.Id)appendTrackToPlaylistView(track);}catch(e){showToast('Failed to add: '+(e?.message||'unknown'));}};
+      let busy=false;
+      row.onclick=async()=>{if(busy)return;busy=true;closeSheet();try{await addTracksToPlaylist(pl,track);}finally{busy=false;}};
       const img=document.createElement('img');img.className='sheet-pl-img';loadImg(img,pl.Id);
       const nm=document.createElement('div');nm.className='sheet-pl-name';nm.textContent=pl.Name;
       row.append(img,nm);el.appendChild(row);
@@ -4639,51 +5005,70 @@ function clearPlCover(){
   document.getElementById('pl-cover-input').value='';
 }
 async function savePlaylist(){
-  const name=document.getElementById('pl-name-input').value.trim();if(!name)return;
+  const name=document.getElementById('pl-name-input').value.trim();
+  if(!name){document.getElementById('pl-name-input').focus();return;}
   const desc=document.getElementById('pl-desc-input').value.trim();
   const btn=document.getElementById('pl-save-btn');btn.disabled=true;btn.textContent='Saving…';
+  const editing=!!S._editingPlId;
+  let plId=S._editingPlId;
+  const problems=[];
   try{
-    let plId=S._editingPlId;
-    if(!plId){
-      // Create WITH the pending track already included. Two reasons:
-      //  1. Eliminates the race where a follow-up /Items POST arrives before
-      //     Jellyfin has fully committed the new playlist.
-      //  2. Some Jellyfin versions don't set MediaType correctly on playlists
-      //     created with Ids:[], which makes subsequent item-adds fail silently
-      //     with a "Failed to add" error. Passing at least one Audio track at
-      //     creation forces MediaType to resolve properly.
+    if(!editing){
+      // Create WITH the pending track already included, so there's no race
+      // between creating the playlist and adding to it.
       const createIds=S._plPendingId?[S._plPendingId]:[];
       const res=await apiPost('/Playlists',{Name:name,UserId:S.uid,Ids:createIds,MediaType:'Audio'});
       plId=res?.Id||res?.id;
-      // Pending track already added at creation — clear so the block below doesn't double-add
       S._plPendingId=null;
-    }
-    if(plId){
-      // Update name/description via item update
-      try{
-        const item=await api(`/Users/${S.uid}/Items/${plId}`);
-        item.Name=name;item.Overview=desc;
-        await fetch(`${S.url}/Items/${plId}`,{method:'POST',headers:{'Content-Type':'application/json',...AH()},body:JSON.stringify(item)});
-      }catch(e){}
-      // Upload cover if selected
-      if(S._coverFile){try{await uploadImage(plId,S._coverFile);bustImgCache(plId);}catch(e){}}
-      // Add pending track (edit-existing path only — new-playlist path added above)
-      if(S._plPendingId){try{await apiPost(`/Playlists/${plId}/Items?Ids=${S._plPendingId}&UserId=${S.uid}`);}catch(e){}}
-    }
-    // Refresh playlists cache
-    const d=await api(`/Users/${S.uid}/Items`,{IncludeItemTypes:'Playlist',Recursive:true,SortBy:'SortName',Fields:'Overview,PrimaryImageAspectRatio'});
-    S.cache.playlists=d.Items||[];
-    closeModal('modal-playlist');
-    showToast(S._editingPlId?'Playlist updated':`"${name}" created`);
-    if(S.libTab==='playlists')renderLib();
-    // Refresh playlist detail view if it's currently open for this playlist
-    if(S._editingPlId && plId){
-      const updatedPl=S.cache.playlists.find(p=>p.Id===plId);
-      if(updatedPl && document.getElementById('view-album').classList.contains('active')){
-        openAlbum(updatedPl);
+      if(!plId)throw httpError(500,'no playlist id');
+      if(desc){
+        try{const it=await api(`/Users/${S.uid}/Items/${plId}`);it.Overview=desc;await jfFetch('POST',`/Items/${plId}`,{body:it,retries:1});}
+        catch(e){problems.push('description');}
+      }
+    }else{
+      let cur=null;try{cur=await api(`/Users/${S.uid}/Items/${plId}`);}catch(e){}
+      const nameChanged=!cur||cur.Name!==name;
+      const descChanged=!cur||(cur.Overview||'')!==desc;
+      if(nameChanged){
+        // The playlist endpoint lets the owner rename (no admin needed);
+        // fall back to the general item editor for older servers.
+        try{await jfFetch('POST',`/Playlists/${plId}`,{body:{Name:name},retries:1});}
+        catch(e){
+          if(e.status===403){
+            closeModal('modal-playlist');btn.disabled=false;btn.textContent='Save';
+            const np=await fixLockedPlaylist({Id:plId,Name:cur?.Name||name},{why:'edit'});
+            if(np){S._editingPlId=np.Id;showEditPlaylist(np);showToast('Now you can edit it — make your changes again');}
+            return;
+          }
+          try{const it=cur||await api(`/Users/${S.uid}/Items/${plId}`);it.Name=name;await jfFetch('POST',`/Items/${plId}`,{body:it,retries:1});}
+          catch(e2){problems.push('name');}
+        }
+      }
+      if(descChanged){
+        try{const it=await api(`/Users/${S.uid}/Items/${plId}`);it.Name=name;it.Overview=desc;await jfFetch('POST',`/Items/${plId}`,{body:it,retries:1});}
+        catch(e){problems.push('description');}
       }
     }
-  }catch{showToast('Failed to save playlist');}
+    let coverMsg='';
+    if(S._coverFile){
+      const r=await setItemCover(plId,S._coverFile,{label:'Cover'});
+      if(!r.ok&&!r.cancelled)coverMsg=r.msg;
+    }
+    S._coverFile=null;
+    await refreshPlaylistsCache();
+    closeModal('modal-playlist');
+    if(coverMsg)showToast(coverMsg,5000);
+    else if(problems.length)showToast(`Saved, but the ${problems.join(' and ')} couldn't be changed (needs an admin account)`,5000);
+    else showToast(editing?'Playlist updated':`"${name}" created`);
+    // Refresh the open playlist so the new name/cover/description show.
+    if(editing&&plId&&document.getElementById('view-album').classList.contains('active')&&S._currentPlaylistId===plId){
+      const updated=plFromCache(plId)||{Id:plId,Name:name,Type:'Playlist'};
+      S.navStack.pop();openAlbum(updated);
+    }
+  }catch(e){
+    console.error('savePlaylist',e);
+    showToast(`Couldn't save the playlist — ${errText(e)}`,4000);
+  }
   btn.disabled=false;btn.textContent=S._editingPlId?'Save':'Create';
 }
 
@@ -4794,10 +5179,11 @@ async function saveMeta(){
       return;
     }
 
+    let coverRes=null;
     if(S._metaCoverFile){
       const imgId=S._metaItem.AlbumId||S._metaItem.Id;
-      await uploadImage(imgId,S._metaCoverFile);
-      bustImgCache(imgId);
+      coverRes=await setItemCover(imgId,S._metaCoverFile,{label:S._metaItem.AlbumId?'Album cover':'Cover'});
+      if(coverRes.ok)S._metaCoverFile=null;
     }
     
     // Update local cache if applicable
@@ -4809,7 +5195,15 @@ async function saveMeta(){
       if(cached){cached.Name=item.Name;cached.SortName=item.Name;}
     }
     
-    closeModal('modal-meta');showToast('Saved');
+    closeModal('modal-meta');
+    if(coverRes&&!coverRes.ok&&!coverRes.cancelled)showToast(`Details saved. ${coverRes.msg}`,5000);
+    else if(coverRes&&coverRes.warn)showToast(coverRes.msg,6000);
+    else showToast('Saved');
+    // Re-render the album page so the new name/year/cover show straight away.
+    if(item.Type==='MusicAlbum'&&document.getElementById('view-album').classList.contains('active')){
+      const cached=S.cache.albums.find(a=>a.Id===item.Id)||item;
+      S.navStack.pop();openAlbum(cached);
+    }
   }catch(e){
     console.error('saveMeta error:',e);
     showToast('Save failed — check console for details');
@@ -6305,7 +6699,8 @@ async function openAlbum(item){
       if(fullItem.SeriesStudio)creatorText=fullItem.SeriesStudio;
       else if(fullItem.Studios?.length)creatorText=fullItem.Studios[0]?.Name||'';
       else creatorText=S.uname;// Fallback to current user
-      mt.textContent=`Playlist by ${creatorText} · ${cnt} song${cnt===1?'':'s'}${durStr?' · '+durStr:''}`;
+      S._currentPlaylistCreator=creatorText;S._currentPlaylistName=fullItem.Name;
+      mt.textContent=playlistMetaText(tracks.Items||[]);
     } else {
       mt.textContent=`${fullItem.AlbumArtist||''} · ${fullItem.ProductionYear||''} · ${cnt} song${cnt===1?'':'s'}${durStr?' · '+durStr:''}`;
     }
@@ -6379,18 +6774,7 @@ async function openAlbum(item){
     sc.appendChild(trackContainer);
     if(isPl){
       // Playlist tracks get drag handles for reordering
-      (tracks.Items||[]).forEach((t,i)=>{
-        const row=mkTrack(t,i+1,S._currentPlaylistTracks,'Playlist',fullItem.Name,null);
-        // Add drag handle for reorder
-        const handle=document.createElement('div');
-        handle.style.cssText='color:var(--text3);padding:8px 4px;cursor:grab;touch-action:none;display:flex;flex-shrink:0;';
-        handle.innerHTML='<svg width="14" height="14" fill="currentColor" viewBox="0 0 24 24"><circle cx="8" cy="6" r="1.6"/><circle cx="8" cy="12" r="1.6"/><circle cx="8" cy="18" r="1.6"/><circle cx="16" cy="6" r="1.6"/><circle cx="16" cy="12" r="1.6"/><circle cx="16" cy="18" r="1.6"/></svg>';
-        row.appendChild(handle);
-        row.dataset.plIdx=i;
-        row.dataset.plItemId=t.PlaylistItemId||t.Id;
-        attachPlaylistDragHandle(handle,row,trackContainer,item.Id);
-        trackContainer.appendChild(row);
-      });
+      (tracks.Items||[]).forEach((t,i)=>trackContainer.appendChild(mkPlaylistRow(t,i,trackContainer,item.Id,fullItem.Name)));
     } else {
       (tracks.Items||[]).forEach((t,i)=>trackContainer.appendChild(mkTrack(t,i+1,tracks.Items,'Album',fullItem.Name,item.Id)));
     }
@@ -6457,29 +6841,28 @@ function attachPlaylistDragHandle(handle,row,container,playlistId){
 
 async function reorderPlaylistTrack(playlistId,fromIdx,toIdx,container){
   if(!S._currentPlaylistTracks||fromIdx===toIdx)return;
-  // Move in local array
+  const before=S._currentPlaylistTracks.slice();
+  const applyOrder=list=>{
+    const rows=[...container.querySelectorAll('.track-row')];
+    list.forEach(t=>{const row=rows.find(r=>r.id===`tr-${t.Id}`);if(row)container.appendChild(row);});
+    renumberPlaylistRows(container);
+  };
   const item=S._currentPlaylistTracks.splice(fromIdx,1)[0];
   S._currentPlaylistTracks.splice(toIdx,0,item);
-  // Re-render track numbers and indices
-  const rows=[...container.querySelectorAll('.track-row')];
-  // Sort DOM to match array
-  S._currentPlaylistTracks.forEach((t,i)=>{
-    const row=rows.find(r=>r.id===`tr-${t.Id}`);
-    if(row){
-      row.dataset.plIdx=i;
-      const num=row.querySelector('.tr-num');
-      if(num&&!num.querySelector('.eq'))num.textContent=i+1;
-      container.appendChild(row);// re-appending moves it to end in order
-    }
-  });
-  // Persist to Jellyfin: move the item to its new position
+  applyOrder(S._currentPlaylistTracks);
+  // Persist. On failure put the rows back, so the screen never shows an
+  // order the server doesn't have.
   const itemId=item.PlaylistItemId||item.Id;
   try{
-    await fetch(`${S.url}/Playlists/${playlistId}/Items/${itemId}/Move/${toIdx}`,{
-      method:'POST',headers:AH(),
-    });
+    await jfFetch('POST',`/Playlists/${playlistId}/Items/${itemId}/Move/${toIdx}`,{retries:1});
   }catch(e){
-    showToast('Could not save new order on server');
+    S._currentPlaylistTracks=before;applyOrder(before);
+    if(e.status===403){
+      const pl=plFromCache(playlistId)||{Id:playlistId,Name:S._currentPlaylistName||'this playlist'};
+      await fixLockedPlaylist(pl,{why:'reorder'});
+      return;
+    }
+    showToast(`Couldn't save the new order — ${errText(e)}`,4000);
   }
 }
 
@@ -6522,9 +6905,9 @@ function toggleAlbumTrackEditor(tracks,albumId){
       try{
         const item=await api(`/Users/${S.uid}/Items/${t.Id}`);
         item.IndexNumber=newNum;
-        await fetch(`${S.url}/Items/${t.Id}`,{method:'POST',headers:{'Content-Type':'application/json',...AH()},body:JSON.stringify(item)});
+        await jfFetch('POST',`/Items/${t.Id}`,{body:item,retries:1});
         showToast(`Track ${newNum}: ${t.Name}`);
-      }catch(e){showToast('Failed to update');}
+      }catch(e){showToast(`Couldn't change the track number — ${errText(e)}`,4000);}
     };
     // Album art
     const artEl=document.createElement('img');artEl.className='tr-art';
@@ -6592,14 +6975,15 @@ function attachAlbumTrackDrag(handle,row,container,tracks,albumId){
       _trackEditorActive=false;
       toggleAlbumTrackEditor(tracks,albumId);
       // Save new order to server in background
+      let failed=0,lastErr=null;
       for(let i=0;i<tracks.length;i++){
         try{
           const full=await api(`/Users/${S.uid}/Items/${tracks[i].Id}`);
           full.IndexNumber=i+1;
-          await fetch(`${S.url}/Items/${tracks[i].Id}`,{method:'POST',headers:{'Content-Type':'application/json',...AH()},body:JSON.stringify(full)});
-        }catch(e){}
+          await jfFetch('POST',`/Items/${tracks[i].Id}`,{body:full,retries:1});
+        }catch(e){failed++;lastErr=e;}
       }
-      showToast('Track order saved');
+      showToast(failed?`Track order only partly saved (${failed} failed) — ${errText(lastErr)}`:'Track order saved',failed?5000:undefined);
     }
     startIdx=null;placeholder=null;
   });
@@ -6610,21 +6994,49 @@ function attachAlbumTrackDrag(handle,row,container,tracks,albumId){
   });
 }
 
+function playlistMetaText(list){
+  const cnt=list.length;
+  const secs=Math.floor(list.reduce((a,t)=>a+(t.RunTimeTicks||0),0)/1e7);
+  let dur='';
+  if(secs>0){const h=Math.floor(secs/3600),m=Math.floor((secs%3600)/60);dur=h>0?`${h} hr ${m} min`:`${m} min`;}
+  return `Playlist by ${S._currentPlaylistCreator||S.uname||''} · ${cnt} song${cnt===1?'':'s'}${dur?' · '+dur:''}`;
+}
+function updatePlaylistMeta(){
+  const meta=document.getElementById('album-meta');
+  if(meta&&S._currentPlaylistTracks)meta.textContent=playlistMetaText(S._currentPlaylistTracks);
+}
+function mkPlaylistRow(t,i,container,plId,plName){
+  const row=mkTrack(t,i+1,S._currentPlaylistTracks,'Playlist',plName||S._currentPlaylistName||'',null);
+  const handle=document.createElement('div');
+  handle.className='pl-drag-handle';
+  handle.style.cssText='color:var(--text3);padding:8px 4px;cursor:grab;touch-action:none;display:flex;flex-shrink:0;';
+  handle.innerHTML='<svg width="14" height="14" fill="currentColor" viewBox="0 0 24 24"><circle cx="8" cy="6" r="1.6"/><circle cx="8" cy="12" r="1.6"/><circle cx="8" cy="18" r="1.6"/><circle cx="16" cy="6" r="1.6"/><circle cx="16" cy="12" r="1.6"/><circle cx="16" cy="18" r="1.6"/></svg>';
+  row.appendChild(handle);
+  row.dataset.plIdx=i;
+  row.dataset.plItemId=t.PlaylistItemId||t.Id;
+  attachPlaylistDragHandle(handle,row,container,plId);
+  return row;
+}
+function renumberPlaylistRows(container){
+  [...container.querySelectorAll('.track-row')].forEach((r,i)=>{
+    r.dataset.plIdx=i;
+    const num=r.querySelector('.tr-num');if(num&&!num.querySelector('.eq'))num.textContent=i+1;
+  });
+}
 function appendTrackToPlaylistView(track){
   const container=document.getElementById('playlist-tracks-container');
   if(!container||!S._currentPlaylistTracks)return;
+  if(S._currentPlaylistTracks.some(t=>normId(t.Id)===normId(track.Id)))return;
   S._currentPlaylistTracks.push(track);
-  container.appendChild(mkTrack(track,S._currentPlaylistTracks.length,S._currentPlaylistTracks,'Playlist',''));
-  // Update the song count in the meta
-  const meta=document.getElementById('album-meta');
-  if(meta)meta.textContent=`Playlist · ${S._currentPlaylistTracks.length} songs`;
+  container.appendChild(mkPlaylistRow(track,S._currentPlaylistTracks.length-1,container,S._currentPlaylistId));
+  updatePlaylistMeta();
 }
 
 async function confirmDeletePlaylist(pl){
-  if(!confirm(`Delete "${pl.Name}"?\n\nThis cannot be undone.`))return;
+  const c=await maAsk({title:`Delete "${pl.Name}"?`,body:'This cannot be undone.',ok:'Delete',danger:true});
+  if(c!=='ok')return;
   try{
-    const r=await fetch(`${S.url}/Items/${pl.Id}`,{method:'DELETE',headers:AH()});
-    if(!r.ok)throw 0;
+    await jfFetch('DELETE',`/Items/${pl.Id}`,{retries:1});
     // Remove from cache immediately
     S.cache.playlists=S.cache.playlists.filter(p=>p.Id!==pl.Id);
     S._currentPlaylistId=null;S._currentPlaylistTracks=null;
@@ -6636,7 +7048,7 @@ async function confirmDeletePlaylist(pl){
     document.getElementById('lib-chip-playlists')?.classList.add('active');
     document.getElementById('lib-new-btn').style.display='flex';
     renderLib();
-  }catch{showToast('Failed to delete');}
+  }catch(e){showToast(`Couldn't delete it — ${e.status===401||e.status===403?'only its owner or a server admin can':errText(e)}`,4000);}
 }
 
 /* ── ADD SONGS TO PLAYLIST SEARCH MODAL ── */
@@ -6700,14 +7112,16 @@ async function doAddSongsSearch(q){
       addBtn.textContent=alreadyAdded?'Added':'+ Add';
       if(alreadyAdded){addBtn.disabled=true;addBtn.style.color='var(--accent)';}
       addBtn.onclick=async()=>{
-        try{
-          await apiPost(`/Playlists/${S._addSongsPlaylist.Id}/Items?Ids=${t.Id}&UserId=${S.uid}`);
-          addBtn.textContent='Added';addBtn.disabled=true;addBtn.style.color='var(--accent)';
+        if(addBtn.disabled)return;
+        addBtn.disabled=true;
+        const res=await addTracksToPlaylist(S._addSongsPlaylist,t);
+        if(res){
+          // A locked playlist may have been swapped for an editable copy.
+          S._addSongsPlaylist=res;
+          document.getElementById('addsongs-title').textContent=`Add to "${res.Name}"`;
+          addBtn.textContent='Added';addBtn.style.color='var(--accent)';
           existingIds.add(t.Id);
-          // Append to playlist view inline
-          appendTrackToPlaylistView(t);
-          showToast(`"${t.Name}" added`);
-        }catch{showToast('Failed to add');}
+        }else addBtn.disabled=false;
       };
       row.append(img,info,addBtn);el.appendChild(row);
     });
@@ -6771,11 +7185,13 @@ async function loadRecommendations(container,tracks,playlistId,attempt=0){
       const addBtn=document.createElement('button');addBtn.className='rec-add-btn';addBtn.textContent='+ Add';
       addBtn.onclick=async(e)=>{
         e.stopPropagation();
-        try{
-          await apiPost(`/Playlists/${playlistId}/Items?Ids=${t.Id}&UserId=${S.uid}`);
-          showToast(`"${t.Name}" added`);
-          // Append to playlist view inline
-          if(S._currentPlaylistId===playlistId)appendTrackToPlaylistView(t);
+        if(addBtn.disabled)return;
+        addBtn.disabled=true;
+        const pl=plFromCache(playlistId)||{Id:playlistId,Name:S._currentPlaylistName||'playlist'};
+        const res=await addTracksToPlaylist(pl,t);
+        if(!res){addBtn.disabled=false;return;}
+        if(res.Id!==playlistId)return; // replaced by a copy — that view re-renders itself
+        {
           // Remove this recommendation row (with a brief fade)
           row.style.transition='opacity .2s,max-height .3s,margin .3s,padding .3s';
           row.style.opacity='0';
@@ -6786,7 +7202,7 @@ async function loadRecommendations(container,tracks,playlistId,attempt=0){
             // If we run out of recommendations, hide the whole section
             if(!recsList.querySelector('.rec-row'))recsDiv.remove();
           },300);
-        }catch{showToast('Failed to add');}
+        }
       };
       row.append(img,info,addBtn);recsList.appendChild(row);
     });
